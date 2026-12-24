@@ -5,7 +5,10 @@
 use serde_json::Value;
 use std::ffi::OsString;
 use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::time::SystemTime;
 
 pub type Point = [f64; 2];
 
@@ -294,6 +297,23 @@ pub fn page(paragraphs: &[String]) -> String {
     )
 }
 
+/// The page as a file only the user can read, gone after signing out.
+pub fn save_page(paragraphs: &[String]) -> std::io::Result<PathBuf> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from).join("splash-ocr");
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+    // those of before were read long ago
+    for f in std::fs::read_dir(&dir)?.flatten() {
+        let old = f.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|t| t.as_secs() > 3600);
+        if old {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let path = dir.join(format!("text-{now:x}.html"));
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?.write_all(page(paragraphs).as_bytes())?;
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,6 +367,9 @@ mod tests {
         let (a, b) = t.all().unwrap();
         let p = t.paragraphs(a, b);
         assert_eq!(p, ["The first paragraph goes on and on.", "Another <one>"]);
+        let file = save_page(&p).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), page(&p));
+        std::fs::remove_file(file).unwrap();
         assert!(page(&p).contains("<p dir=\"auto\">Another &lt;one&gt;</p>"));
         let t = sample(&[line("東京都", 0.0, 0.0, false), line("新宿区", 0.0, 24.0, false)]);
         assert_eq!(t.paragraphs((0, 0), (1, 3)), ["東京都新宿区"]);
