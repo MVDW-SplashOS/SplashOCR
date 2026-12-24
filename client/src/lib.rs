@@ -297,9 +297,27 @@ pub fn page(paragraphs: &[String]) -> String {
     )
 }
 
+fn pages() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from).join("splash-ocr")
+}
+
+/// For the browser: what a page of [`save_page`] says, if `uri` is one. It is
+/// there to be translated.
+pub fn saved_text(uri: &str) -> Option<String> {
+    let path = PathBuf::from(uri.strip_prefix("file://")?);
+    let name = path.file_name()?.to_str()?;
+    if path.parent()? != pages() || !name.starts_with("text-") {
+        return None;
+    }
+    let page = std::fs::read_to_string(&path).ok()?;
+    let body = page.split_once("<body>")?.1;
+    let text: String = body.split('<').map(|t| t.split_once('>').map_or(t, |t| t.1)).collect();
+    Some(text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&").trim().into())
+}
+
 /// The page as a file only the user can read, gone after signing out.
 pub fn save_page(paragraphs: &[String]) -> std::io::Result<PathBuf> {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from).join("splash-ocr");
+    let dir = pages();
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
     // those of before were read long ago
     for f in std::fs::read_dir(&dir)?.flatten() {
@@ -369,7 +387,11 @@ mod tests {
         assert_eq!(p, ["The first paragraph goes on and on.", "Another <one>"]);
         let file = save_page(&p).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), page(&p));
+        let uri = format!("file://{}", file.display());
+        assert_eq!(saved_text(&uri).unwrap(), "The first paragraph goes on and on.\nAnother <one>");
+        assert_eq!((saved_text("https://a.example/text-1"), saved_text("file:///etc/passwd")), (None, None));
         std::fs::remove_file(file).unwrap();
+        assert_eq!(saved_text(&uri), None);
         assert!(page(&p).contains("<p dir=\"auto\">Another &lt;one&gt;</p>"));
         let t = sample(&[line("東京都", 0.0, 0.0, false), line("新宿区", 0.0, 24.0, false)]);
         assert_eq!(t.paragraphs((0, 0), (1, 3)), ["東京都新宿区"]);
