@@ -1,0 +1,29 @@
+[workspace]
+members = ["client"]
+
+[package]
+name = "splash-ocr"
+version = "0.1.0"
+edition = "2021"
+description = "Reads the text in pictures, on this computer"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/MVDW-SplashOS/SplashOCR"
+
+[lib]
+name = "splash_ocr"
+path = "src/lib.rs"
+
+[[bin]]
+name = "splash-ocr"
+path = "src/main.rs"
+
+[dependencies]
+rten = { version = "0.28", default-features = false, features = ["onnx_format", "mmap"] }
+rten-tensor = "0.28"
+rten-imageproc = "0.28"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff", "pnm", "rayon"] }
+serde_json = "1"
+
+[profile.release]
+lto = true
+strip = true

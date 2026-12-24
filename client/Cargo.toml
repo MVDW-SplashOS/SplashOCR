@@ -1,0 +1,10 @@
+[package]
+name = "splash-ocr-client"
+version = "0.1.0"
+edition = "2021"
+description = "Text in pictures, for apps: asks splash-ocr, and knows what is selected"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/MVDW-SplashOS/SplashOCR"
+
+[dependencies]
+serde_json = "1"
