@@ -2,13 +2,16 @@
 //! knows what is under the pointer, what is selected, and what that says.
 //! The drawing is the app's own (they have different versions of GTK).
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
+
+const STOPPED: &str = "not wanted any longer";
 
 pub type Point = [f64; 2];
 
@@ -56,6 +59,15 @@ pub fn picture(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
 /// What the picture (a file's bytes, or [`picture`]) says. Takes a second or
 /// so: not for the thread of the window.
 pub fn read(picture: &[u8]) -> Result<Text, String> {
+    read_while(picture, || true)
+}
+
+/// [`read`], but it stops (an error) once the picture is not `wanted` any
+/// longer: another one is, and reading takes all processors.
+pub fn read_while(picture: &[u8], wanted: impl Fn() -> bool + Sync) -> Result<Text, String> {
+    if !wanted() {
+        return Err(STOPPED.into());
+    }
     let mut child = Command::new(program())
         .args(["--json", "-"])
         .stdin(Stdio::piped())
@@ -66,17 +78,43 @@ pub fn read(picture: &[u8]) -> Result<Text, String> {
             std::io::ErrorKind::NotFound => "Reading text needs the package splash_ocr.".to_string(),
             _ => format!("splash-ocr: {e}"),
         })?;
-    // it reads everything before it says anything
-    let sent = child.stdin.take().map(|mut i| i.write_all(picture));
-    let out = child.wait_with_output().map_err(|e| format!("splash-ocr: {e}"))?;
-    if !out.status.success() {
-        let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+    let done = AtomicBool::new(false);
+    let (sent, said, why, status) = std::thread::scope(|s| {
+        let all = |from: Option<&mut dyn Read>| {
+            let mut out = Vec::new();
+            from.map(|f| f.read_to_end(&mut out));
+            out
+        };
+        // (each pipe by itself, or a full one would hold up the others)
+        let sent = s.spawn(move || stdin.map(|mut i| i.write_all(picture)));
+        let why = s.spawn(move || all({ stderr }.as_mut().map(|e| e as &mut dyn Read)));
+        let status = s.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                if !wanted() {
+                    let _ = child.kill();
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            child.wait()
+        });
+        let said = all({ stdout }.as_mut().map(|o| o as &mut dyn Read));
+        done.store(true, Ordering::Relaxed);
+        (sent.join().ok().flatten(), said, why.join().unwrap_or_default(), status.join())
+    });
+    if !wanted() {
+        return Err(STOPPED.into());
+    }
+    let status = status.map_err(|_| "splash-ocr was lost.".to_string())?.map_err(|e| format!("splash-ocr: {e}"))?;
+    if !status.success() {
+        let why = String::from_utf8_lossy(&why).trim().to_string();
         return Err(if why.is_empty() { "splash-ocr stopped.".into() } else { why });
     }
     if let Some(Err(e)) = sent {
         return Err(format!("splash-ocr: {e}"));
     }
-    Text::parse(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| "splash-ocr gave another kind of answer.".into())
+    Text::parse(&String::from_utf8_lossy(&said)).ok_or_else(|| "splash-ocr gave another kind of answer.".into())
 }
 
 impl Text {
@@ -122,8 +160,6 @@ impl Text {
         let i = self.over(p)?;
         let line = &self.lines[i];
         let at = line.character(line.along(p).0);
-        // letters and digits belong together, spaces too, a sign is alone
-        let kind = |c: char| if c.is_alphanumeric() || c == '_' || c == '\'' || c == '\u{2019}' { 0 } else if c.is_whitespace() { 1 } else { 2 };
         let k = kind(line.text[at]);
         let (mut from, mut to) = (at, at + 1);
         while k < 2 && from > 0 && kind(line.text[from - 1]) == k {
@@ -171,29 +207,34 @@ impl Text {
 
     /// The same, with the lines of a paragraph made one: for translating.
     pub fn paragraphs(&self, a: Spot, b: Spot) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        let mut before: Option<usize> = None;
-        for (i, r) in self.parts(a, b) {
-            let part: String = self.lines[i].text[r].iter().collect();
-            let part = part.trim();
-            let b = before.replace(i).map(|b| &self.lines[b]);
-            match out.last_mut().filter(|_| b.is_some_and(|b| b.goes_on_beside(&self.lines[i]) || b.goes_on_below(&self.lines[i]))) {
-                Some(p) => {
-                    let cjk = |c: Option<char>| c.is_some_and(|c| ('\u{2e80}'..'\u{a000}').contains(&c) || ('\u{f900}'..'\u{fb00}').contains(&c) || ('\u{ff00}'..'\u{fff0}').contains(&c));
-                    let small = part.chars().next().is_some_and(char::is_lowercase);
-                    let split = p.strip_suffix('-').filter(|w| small && w.chars().next_back().is_some_and(char::is_lowercase)).map(str::len);
-                    if let Some(at) = split {
-                        p.truncate(at);
-                    } else if !(cjk(p.chars().next_back()) && cjk(part.chars().next())) {
-                        p.push(' ');
-                    }
-                    p.push_str(part);
-                }
-                None => out.push(part.into()),
-            }
-        }
-        out.retain(|p| !p.is_empty());
-        out
+        let parts: Vec<_> = self.parts(a, b).collect();
+        let goes_on = |k: usize| parts.get(k + 1).is_some_and(|(next, _)| self.goes_on(parts[k].0, *next));
+        joined(parts.iter().enumerate().map(|(k, (i, r))| (self.lines[*i].text[r.clone()].iter().collect(), goes_on(k))))
+    }
+
+    /// Line `next` belongs to the paragraph of line `i`.
+    fn goes_on(&self, i: usize, next: usize) -> bool {
+        let (line, next) = (&self.lines[i], &self.lines[next]);
+        line.goes_on_beside(next) || line.goes_on_below(next)
+    }
+
+    /// For a script that lets one select it, in a picture of this size: of
+    /// each line its corners (`quad`), its characters, of each of those where
+    /// it begins and ends along the line (`cells`) and its [`kind`], what
+    /// comes `after` the line, and whether its paragraph `goes_on`.
+    pub fn json(&self, width: u32, height: u32) -> Value {
+        let line = |(i, l): (usize, &Line)| {
+            let next = self.lines.get(i + 1);
+            json!({
+                "quad": l.quad,
+                "text": l.text.iter().map(char::to_string).collect::<Vec<_>>(),
+                "cells": l.cells,
+                "kinds": l.text.iter().map(|c| kind(*c)).collect::<Vec<_>>(),
+                "after": next.map_or("", |n| if l.goes_on_beside(n) { " " } else { "\n" }),
+                "goes_on": next.is_some() && self.goes_on(i, i + 1),
+            })
+        };
+        json!({"width": width, "height": height, "lines": self.lines.iter().enumerate().map(line).collect::<Vec<_>>()})
     }
 
     /// What to mark in the picture for it.
@@ -214,6 +255,44 @@ impl Text {
         }
         out
     }
+}
+
+/// Letters and digits belong together (0), spaces too (1), a sign is alone (2).
+fn kind(c: char) -> u8 {
+    if c.is_alphanumeric() || c == '_' || c == '\'' || c == '\u{2019}' {
+        0
+    } else if c.is_whitespace() {
+        1
+    } else {
+        2
+    }
+}
+
+/// Parts of lines, and of each whether the next is of the same paragraph, as
+/// paragraphs: a word that was split is one again.
+pub fn joined(parts: impl IntoIterator<Item = (String, bool)>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut more = false;
+    for (part, goes_on) in parts {
+        let part = part.trim();
+        match out.last_mut().filter(|_| more) {
+            Some(p) => {
+                let cjk = |c: Option<char>| c.is_some_and(|c| ('\u{2e80}'..'\u{a000}').contains(&c) || ('\u{f900}'..'\u{fb00}').contains(&c) || ('\u{ff00}'..'\u{fff0}').contains(&c));
+                let small = part.chars().next().is_some_and(char::is_lowercase);
+                let split = p.strip_suffix('-').filter(|w| small && w.chars().next_back().is_some_and(char::is_lowercase)).map(str::len);
+                if let Some(at) = split {
+                    p.truncate(at);
+                } else if !(cjk(p.chars().next_back()) && cjk(part.chars().next())) {
+                    p.push(' ');
+                }
+                p.push_str(part);
+            }
+            None => out.push(part.into()),
+        }
+        more = goes_on;
+    }
+    out.retain(|p| !p.is_empty());
+    out
 }
 
 /// Each character reaches half way to the ones beside it.
@@ -367,6 +446,18 @@ mod tests {
     }
 
     #[test]
+    fn for_a_script() {
+        let t = sample(&[line("a b-", 0.0, 0.0, false), line("c", 0.0, 24.0, false), line("d", 0.0, 90.0, false)]);
+        let v = t.json(100, 50);
+        assert_eq!((&v["width"], &v["height"], &v["lines"][0]["quad"][1]), (&json!(100), &json!(50), &json!([40.0, 0.0])));
+        assert_eq!((&v["lines"][0]["text"], &v["lines"][0]["kinds"]), (&json!(["a", " ", "b", "-"]), &json!([0, 1, 0, 2])));
+        assert_eq!(v["lines"][0]["cells"][1], json!([0.25, 0.5]));
+        let ends: Vec<_> = (0..3).map(|i| (v["lines"][i]["after"].as_str().unwrap(), v["lines"][i]["goes_on"].as_bool().unwrap())).collect();
+        assert_eq!(ends, [("\n", true), ("\n", false), ("", false)]);
+        assert_eq!(joined([("a b-".into(), true), ("c".into(), false), ("d".into(), false)]), ["a bc", "d"]);
+    }
+
+    #[test]
     fn from_the_right() {
         let t = sample(&[line("אבג", 0.0, 0.0, true)]);
         // the first letter is at the right
@@ -408,5 +499,28 @@ mod tests {
         assert_eq!(Text::parse("{\"lines\": [{\"quad\": [], \"text\": \"a\", \"at\": [0.5]}]}"), None);
         assert_eq!(Text::parse("no"), None);
         assert_eq!(&picture(1, 1, &[1, 2, 3, 4])[..3], b"P7\n");
+    }
+
+    #[test]
+    fn asking() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = std::env::temp_dir().join(format!("splash-ocr-client-{}", std::process::id()));
+        let says = |what: &str| {
+            std::fs::write(&f, format!("#!/bin/sh\n{what}\n")).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        std::env::set_var("SPLASH_OCR", &f);
+        // (more than a pipe holds, both ways)
+        let big = vec![7u8; 1 << 20];
+        says("cat > /dev/null; head -c 300000 /dev/zero >&2; echo '{\"lines\": []}'");
+        assert_eq!(read(&big), Ok(Text::default()));
+        says("cat > /dev/null; echo it broke >&2; exit 1");
+        assert_eq!(read(&big), Err("it broke".into()));
+        // another picture is wanted
+        says("exec sleep 20");
+        let start = std::time::Instant::now();
+        assert_eq!(read_while(&big, || start.elapsed().as_millis() < 100), Err(STOPPED.into()));
+        assert!(start.elapsed().as_secs() < 5);
+        std::fs::remove_file(f).unwrap();
     }
 }
