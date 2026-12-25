@@ -58,7 +58,21 @@ fn run(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// The app that asked (its process) is in SPLASH_OCR_PARENT: without it nobody
+/// is there to read this, or to wake it when it was paused.
+fn end_with_parent() {
+    let Some(parent) = std::env::var("SPLASH_OCR_PARENT").ok().and_then(|p| p.parse::<i32>().ok()) else { return };
+    unsafe {
+        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+        // (it may be gone already)
+        if libc::getppid() != parent {
+            libc::_exit(1);
+        }
+    }
+}
+
 fn main() -> ExitCode {
+    end_with_parent();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,

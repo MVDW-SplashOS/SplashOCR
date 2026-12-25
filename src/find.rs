@@ -1,12 +1,14 @@
 //! Where the lines of text are: the model says of every pixel how likely it is
 //! in the middle of text, and the spots that makes are the lines (DBNet).
 
-use crate::{load, Point, Quad};
+use crate::{cores, load, Point, Quad, FEW};
 use image::{imageops, RgbImage};
+use rten::{RunOptions, ThreadPool};
 use rten_imageproc::{find_contours, RetrievalMode};
 use rten_tensor::prelude::*;
 use rten_tensor::NdTensor;
 use std::path::Path;
+use std::sync::Arc;
 
 /// A pixel of text, and a line of them.
 const PIXEL: f32 = 0.3;
@@ -33,7 +35,9 @@ pub fn lines(picture: &RgbImage, models: &Path) -> Result<Vec<Quad>, String> {
     const STD: [f32; 3] = [0.229, 0.224, 0.225];
     // (blue first, as the model has learned it)
     let input = NdTensor::from_fn([1, 3, sh as usize, sw as usize], |[_, c, y, x]| (small.get_pixel(x as u32, y as u32)[2 - c] as f32 / 255.0 - MEAN[c]) / STD[c]);
-    let out = load(models, "find")?.run_one(input.view().into(), None).map_err(|e| e.to_string())?;
+    let threads = ThreadPool::with_num_threads(cores().min(FEW));
+    let options = RunOptions::default().with_thread_pool(Some(Arc::new(threads)));
+    let out = load(models, "find")?.run_one(input.view().into(), Some(options)).map_err(|e| e.to_string())?;
     let map: NdTensor<f32, 4> = out.try_into().map_err(|_| "find: another kind of model".to_string())?;
     let map = map.slice((0, 0));
     let mask = map.map(|p| *p > PIXEL);

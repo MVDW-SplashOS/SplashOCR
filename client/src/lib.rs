@@ -9,7 +9,10 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
+
+mod saved;
+pub use saved::{keep, kept, words, Moment};
 
 const STOPPED: &str = "not wanted any longer";
 
@@ -65,11 +68,32 @@ pub fn read(picture: &[u8]) -> Result<Text, String> {
 /// [`read`], but it stops (an error) once the picture is not `wanted` any
 /// longer: another one is, and reading takes all processors.
 pub fn read_while(picture: &[u8], wanted: impl Fn() -> bool + Sync) -> Result<Text, String> {
+    read_as_told(picture, || if wanted() { Go::On } else { Go::Stop })
+}
+
+/// What a reader is to do now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Go {
+    On,
+    /// Another picture goes first: it stands still, and goes on from there.
+    Wait,
+    Stop,
+}
+
+/// [`read`], for more pictures than one: `now` says all the time whether this
+/// one is to go on.
+pub fn read_as_told(picture: &[u8], now: impl Fn() -> Go + Sync) -> Result<Text, String> {
+    const OFTEN: Duration = Duration::from_millis(10);
+    while now() == Go::Wait {
+        std::thread::sleep(OFTEN);
+    }
+    let wanted = || now() != Go::Stop;
     if !wanted() {
         return Err(STOPPED.into());
     }
     let mut child = Command::new(program())
         .args(["--json", "-"])
+        .env("SPLASH_OCR_PARENT", std::process::id().to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -90,12 +114,19 @@ pub fn read_while(picture: &[u8], wanted: impl Fn() -> bool + Sync) -> Result<Te
         let sent = s.spawn(move || stdin.map(|mut i| i.write_all(picture)));
         let why = s.spawn(move || all({ stderr }.as_mut().map(|e| e as &mut dyn Read)));
         let status = s.spawn(|| {
+            let mut still = false;
             while !done.load(Ordering::Relaxed) {
-                if !wanted() {
+                let go = now();
+                if go == Go::Stop {
                     let _ = child.kill();
                     break;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(15));
+                if still != (go == Go::Wait) {
+                    still = !still;
+                    // (it was not waited for yet, so the number is still its own)
+                    unsafe { libc::kill(child.id() as i32, if still { libc::SIGSTOP } else { libc::SIGCONT }) };
+                }
+                std::thread::sleep(OFTEN);
             }
             child.wait()
         });
@@ -126,8 +157,12 @@ impl Text {
                 *p = [l["quad"][i][0].as_f64()?, l["quad"][i][1].as_f64()?];
             }
             let text: Vec<char> = l["text"].as_str()?.chars().collect();
-            let at: Vec<f64> = l["at"].as_array()?.iter().map(Value::as_f64).collect::<Option<_>>()?;
-            (at.len() == text.len() && !text.is_empty()).then(|| Line { quad, text, cells: cells(&at) })
+            // (`cells`: one that was kept)
+            let cells = match l["cells"].as_array() {
+                Some(all) => all.iter().map(|c| Some((c[0].as_f64()?, c[1].as_f64()?))).collect::<Option<Vec<_>>>()?,
+                None => cells(&l["at"].as_array()?.iter().map(Value::as_f64).collect::<Option<Vec<_>>>()?),
+            };
+            (cells.len() == text.len() && !text.is_empty()).then_some(Line { quad, text, cells })
         };
         Some(Text { lines: v["lines"].as_array()?.iter().map(line).collect::<Option<_>>()? })
     }
@@ -516,6 +551,31 @@ mod tests {
         assert_eq!(read(&big), Ok(Text::default()));
         says("cat > /dev/null; echo it broke >&2; exit 1");
         assert_eq!(read(&big), Err("it broke".into()));
+        // it stands still while another one goes first, and goes on after that
+        let count = f.with_extension("count");
+        says(&format!("cat > /dev/null; for i in 1 2 3 4 5 6 7 8; do echo $i >> {}; sleep 0.05; done; echo '{{\"lines\": []}}'", count.display()));
+        let (start, at) = (std::time::Instant::now(), std::sync::Mutex::new(vec![]));
+        let now = || {
+            let ms = start.elapsed().as_millis();
+            if (200..900).contains(&ms) {
+                if ms > 300 {
+                    at.lock().unwrap().push(std::fs::read(&count).unwrap_or_default().len());
+                }
+                return Go::Wait;
+            }
+            Go::On
+        };
+        assert_eq!(read_as_told(&big, now), Ok(Text::default()));
+        assert!(start.elapsed().as_millis() >= 900);
+        let at = at.into_inner().unwrap();
+        assert!(at.len() > 10 && at.iter().all(|n| *n == at[0] && *n < 16), "{at:?}");
+        assert_eq!(std::fs::read(&count).unwrap().len(), 16);
+        std::fs::remove_file(count).unwrap();
+        // one that stands still can be stopped
+        says("exec sleep 20");
+        let start = std::time::Instant::now();
+        assert_eq!(read_as_told(&big, || if start.elapsed().as_millis() < 100 { Go::On } else if start.elapsed().as_millis() < 300 { Go::Wait } else { Go::Stop }), Err(STOPPED.into()));
+        assert!(start.elapsed().as_secs() < 5);
         // another picture is wanted
         says("exec sleep 20");
         let start = std::time::Instant::now();

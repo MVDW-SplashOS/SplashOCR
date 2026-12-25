@@ -1,9 +1,10 @@
 //! What the lines say. There is a model for each kind of script; a few lines
-//! tell which one fits the picture.
+//! tell which one fits the picture. Lines are read side by side.
 
 use crate::find::{between, far};
-use crate::{load, Line, Quad};
+use crate::{load, side_by_side, Line, Quad};
 use image::RgbImage;
+use rten::RunOptions;
 use rten_tensor::prelude::*;
 use rten_tensor::NdTensor;
 use std::path::Path;
@@ -14,6 +15,8 @@ const SHORTEST: usize = 48;
 const LONGEST: usize = 3200;
 /// The lines that tell which script it is.
 const TASTE: usize = 5;
+/// Of those, the ones that tell whether a rarer script is worth more.
+const FIRST_TASTE: usize = 2;
 /// As sure as this, no other script is tried.
 const CERTAIN: f32 = 0.93;
 /// Latin with accents, and Chinese and Japanese (with plain Latin), are tried first.
@@ -38,9 +41,9 @@ impl Reader {
         Ok(Reader { model: load(models, name)?, letters, from_right: name == "arabic" })
     }
 
-    pub fn read(&self, picture: &RgbImage, quad: &Quad) -> Result<Line, String> {
+    pub fn read(&self, picture: &RgbImage, quad: &Quad, how: &RunOptions) -> Result<Line, String> {
         let input = strip(picture, quad);
-        let out = self.model.run_one(input.view().into(), None).map_err(|e| e.to_string())?;
+        let out = self.model.run_one(input.view().into(), Some(how.clone())).map_err(|e| e.to_string())?;
         let out: NdTensor<f32, 3> = out.try_into().map_err(|_| "read: another kind of model".to_string())?;
         let out = out.slice(0);
         let [steps, classes] = out.shape();
@@ -156,50 +159,73 @@ fn turned(text: &str, at: &[f32]) -> (String, Vec<f32>) {
 }
 
 /// A line that can hardly be read may be upside down.
-fn either_way(reader: &Reader, picture: &RgbImage, q: &Quad) -> Result<Line, String> {
-    let line = reader.read(picture, q)?;
+fn either_way(reader: &Reader, picture: &RgbImage, q: &Quad, how: &RunOptions) -> Result<Line, String> {
+    let line = reader.read(picture, q, how)?;
     if line.sure >= CERTAIN {
         return Ok(line);
     }
-    let other = reader.read(picture, &[q[2], q[3], q[0], q[1]])?;
+    let other = reader.read(picture, &[q[2], q[3], q[0], q[1]], how)?;
     Ok(if other.sure > line.sure + 0.05 { other } else { line })
 }
 
 /// All lines, with the model that knows their script.
 pub fn lines(picture: &RgbImage, quads: &[Quad], models: &Path) -> Result<Vec<Line>, String> {
     // the longest lines tell the most
-    let mut by_length: Vec<&Quad> = quads.iter().collect();
-    by_length.sort_by(|a, b| (far(b[0], b[1]) / far(b[1], b[2]).max(1.0)).total_cmp(&(far(a[0], a[1]) / far(a[1], a[2]).max(1.0))));
-    by_length.truncate(TASTE);
-    let try_out = |name: &str| -> Result<(f32, Reader), String> {
-        let r = Reader::new(models, name)?;
+    let mut by_length: Vec<usize> = (0..quads.len()).collect();
+    let long = |i: usize| far(quads[i][0], quads[i][1]) / far(quads[i][1], quads[i][2]).max(1.0);
+    by_length.sort_by(|a, b| long(*b).total_cmp(&long(*a)));
+    let (taste, others) = by_length.split_at(TASTE.min(quads.len()));
+    let how_well = |read: &[Line]| {
         let (mut sum, mut n) = (0.0, 0.0f32);
-        for q in &by_length {
-            let l = either_way(&r, picture, q)?;
+        for (l, i) in read.iter().zip(taste) {
             // what it passes over counts too: the least there can be in a
             // line this long, widely spaced
             let read = l.text.chars().filter(|c| !c.is_whitespace()).count() as f32;
-            let long = read.max(far(q[0], q[1]) / far(q[1], q[2]).max(1.0) * 0.6).max(1.0);
             sum += l.sure * read;
-            n += long;
+            n += read.max(long(*i) * 0.6).max(1.0);
         }
-        Ok((sum / n.max(1.0), r))
+        sum / n.max(1.0)
     };
-    let mut best: Option<(f32, Reader)> = None;
+    // these lines of the taste, by each of the readers
+    let some = |readers: &[Reader], of: std::ops::Range<usize>| -> Result<Vec<Vec<Line>>, String> {
+        let n = of.len();
+        let mut read = side_by_side(readers.len() * n, |i, how| either_way(&readers[i / n], picture, &quads[taste[of.start + i % n]], how)).into_iter();
+        readers.iter().map(|_| read.by_ref().take(n).collect()).collect()
+    };
+    let mut best: Option<(f32, Reader, Vec<Line>)> = None;
     for group in [&FIRST[..], &OTHERS[..]] {
-        for name in group {
-            let new = try_out(name)?;
+        let mut readers = side_by_side(group.len(), |i, _| Reader::new(models, group[i])).into_iter().collect::<Result<Vec<_>, _>>()?;
+        // letters that are hard to read are more often Latin than another
+        // script: who does no better with the first lines gets no more of them
+        let few = if best.is_some() { FIRST_TASTE.min(taste.len()) } else { taste.len() };
+        let mut read = some(&readers, 0..few)?;
+        if let Some(b) = best.as_ref().filter(|_| few < taste.len()) {
+            let least = how_well(&b.2[..few]) - 0.1;
+            let (r, l): (Vec<_>, Vec<_>) = readers.into_iter().zip(read).filter(|(_, l)| how_well(l) > least).unzip();
+            (readers, read) = (r, l);
+            for (l, more) in read.iter_mut().zip(some(&readers, few..taste.len())?) {
+                l.extend(more);
+            }
+        }
+        for (reader, read) in readers.into_iter().zip(read) {
+            let well = how_well(&read);
             // the one before is kept when it is nearly as good
-            if best.as_ref().is_none_or(|b| new.0 > b.0 + 0.02) {
-                best = Some(new);
+            if best.as_ref().is_none_or(|b| well > b.0 + 0.02) {
+                best = Some((well, reader, read));
             }
         }
         if best.as_ref().is_some_and(|b| b.0 >= CERTAIN) {
             break;
         }
     }
-    let Some((_, reader)) = best else { return Ok(vec![]) };
-    quads.iter().map(|q| either_way(&reader, picture, q)).collect()
+    let Some((_, reader, mut read)) = best else { return Ok(vec![]) };
+    for l in side_by_side(others.len(), |i, how| either_way(&reader, picture, &quads[others[i]], how)) {
+        read.push(l?);
+    }
+    // back in the order they came in
+    let mut all: Vec<(usize, Line)> = by_length.iter().copied().zip(read).collect();
+    all.sort_by_key(|l| l.0);
+    Ok(all.into_iter().map(|l| l.1).collect())
 }
 
 #[cfg(test)]

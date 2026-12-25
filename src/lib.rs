@@ -9,8 +9,11 @@ pub mod order;
 pub mod read;
 
 use image::RgbImage;
+use rten::{RunOptions, ThreadPool};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 pub type Point = [f32; 2];
 
@@ -55,7 +58,43 @@ pub fn json(picture: &RgbImage, lines: &[Line]) -> Value {
     })
 }
 
+/// The processors to use, and how many threads make one part of the work
+/// faster: with more than a few they mostly wait for each other.
+pub(crate) fn cores() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get()).min(24)
+}
+pub(crate) const FEW: usize = 4;
+
+/// `work` for 0 up to `jobs`, side by side: a line of text is too little work
+/// to share between processors, so each line gets one of its own (a few, when
+/// there are not many lines).
+pub(crate) fn side_by_side<T: Send>(jobs: usize, work: impl Fn(usize, &RunOptions) -> T + Sync) -> Vec<T> {
+    let each = (cores() / jobs.max(1)).clamp(1, FEW);
+    let next = AtomicUsize::new(0);
+    let mut done: Vec<(usize, T)> = std::thread::scope(|s| {
+        let worker = || {
+            let options = RunOptions::default().with_thread_pool(Some(Arc::new(ThreadPool::with_num_threads(each))));
+            let mine = || Some(next.fetch_add(1, Ordering::Relaxed)).filter(|i| *i < jobs);
+            std::iter::from_fn(mine).map(|i| (i, work(i, &options))).collect::<Vec<_>>()
+        };
+        let all: Vec<_> = (0..(cores() / each).clamp(1, jobs.max(1))).map(|_| s.spawn(worker)).collect();
+        all.into_iter().flat_map(|w| w.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+    });
+    done.sort_by_key(|d| d.0);
+    done.into_iter().map(|d| d.1).collect()
+}
+
 pub(crate) fn load(models: &Path, name: &str) -> Result<rten::Model, String> {
     let path = models.join(name).with_extension("onnx");
     rten::Model::load_file(&path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn all_and_in_order() {
+        for jobs in [0, 1, 3, 200] {
+            assert_eq!(super::side_by_side(jobs, |i, _| i * 2), (0..jobs).map(|i| i * 2).collect::<Vec<_>>());
+        }
+    }
 }

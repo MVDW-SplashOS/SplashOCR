@@ -1013,6 +1013,7 @@ name = "splash-ocr"
 version = "0.1.0"
 dependencies = [
  "image",
+ "libc",
  "rten",
  "rten-imageproc",
  "rten-tensor",
@@ -1023,6 +1024,7 @@ dependencies = [
 name = "splash-ocr-client"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "serde_json",
 ]
 

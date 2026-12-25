@@ -23,6 +23,7 @@ rten-tensor = "0.28"
 rten-imageproc = "0.28"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff", "pnm", "rayon"] }
 serde_json = "1"
+libc = "0.2"
 
 [profile.release]
 lto = true

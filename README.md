@@ -11,10 +11,23 @@ splash-ocr -                    # a picture from another program
 
 - `src/`: the program. It finds the lines (`find.rs`), reads them (`read.rs`),
   also slanted, on their side and upside down, and puts them in the order
-  people read them: columns, rows of a table (`order.rs`).
+  people read them: columns, rows of a table (`order.rs`). Each line is read
+  on a processor of its own, many at once.
 - `client/`: `splash-ocr-client`, the crate for apps. It runs the program and
   knows which characters are under the pointer or selected, where to mark
   them, and what they say. Without GTK: the apps have different versions.
+  A reading can stand still while another picture goes first
+  (`read_as_told`), and ends with its app.
+
+## What was read, kept
+
+`client/src/saved.rs` keeps what was read in a file of the user (`keep`,
+`kept`), of a film for each moment. The words are with the file, in its
+extended attribute `user.splashos.text`: `{"of": [size, seconds, nanoseconds],
+"words": [[moment, words], …]}`, 3 kB at most. A search finds them with
+`words(file)` and has to read nothing. Where each letter is goes to
+`~/.cache/splash-ocr`. Neither counts once the file was changed; its content
+and date stay as they are.
 
 ## Models
 

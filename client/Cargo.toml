@@ -8,3 +8,4 @@ repository = "https://github.com/MVDW-SplashOS/SplashOCR"
 
 [dependencies]
 serde_json = "1"
+libc = "0.2"
