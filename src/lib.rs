@@ -40,7 +40,28 @@ pub fn models() -> PathBuf {
 }
 
 pub fn text_in(picture: &RgbImage, models: &Path) -> Result<Vec<Line>, String> {
+    text_in_steps(picture, models, None)
+}
+
+/// Where the lines are, before they are read, and whether that is all of them.
+pub type Places<'a> = &'a dyn Fn(&[Line], bool);
+
+/// [`text_in`], which tells first where there is text.
+pub fn text_in_steps(picture: &RgbImage, models: &Path, places: Option<Places>) -> Result<Vec<Line>, String> {
+    let tell = |quads: &[Quad], all: bool| {
+        if let Some(places) = places {
+            let mut lines: Vec<Line> = quads.iter().map(|q| Line { quad: *q, text: String::new(), at: vec![], sure: 0.0 }).collect();
+            order::sort(&mut lines);
+            places(&lines, all);
+        }
+    };
+    if places.is_some() {
+        if let Some(quads) = find::glimpse(picture, models)? {
+            tell(&quads, false);
+        }
+    }
     let quads = find::lines(picture, models)?;
+    tell(&quads, true);
     if quads.is_empty() {
         return Ok(vec![]);
     }
@@ -58,10 +79,17 @@ pub fn json(picture: &RgbImage, lines: &[Line]) -> Value {
     })
 }
 
+/// Nobody waits for it yet: other things on this computer go first, and some
+/// processors stay free.
+pub fn gentle() -> bool {
+    std::env::var_os("SPLASH_OCR_GENTLE").is_some()
+}
+
 /// The processors to use, and how many threads make one part of the work
 /// faster: with more than a few they mostly wait for each other.
 pub(crate) fn cores() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get()).min(24)
+    let all = std::thread::available_parallelism().map_or(1, |n| n.get()).min(24);
+    if gentle() { all.div_ceil(2) } else { all }
 }
 pub(crate) const FEW: usize = 4;
 

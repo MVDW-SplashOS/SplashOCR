@@ -56,3 +56,23 @@ fn nothing_to_read() {
     assert!(read(&image::RgbImage::new(1, 1)).is_empty());
     assert!(read(&image::RgbImage::new(5000, 4)).is_empty());
 }
+
+/// An app gets the places first: of a large picture two times.
+#[test]
+fn places_first() {
+    let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("models");
+    let small = image::open(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/pictures/small.png")).unwrap().into_rgb8();
+    let scale = 1400 / small.width().max(small.height()) + 1;
+    let large = image::imageops::resize(&small, small.width() * scale, small.height() * scale, image::imageops::FilterType::Triangle);
+    for (picture, told) in [(&small, None), (&large, Some(false))] {
+        let steps = std::cell::RefCell::new(vec![]);
+        let places = |lines: &[splash_ocr::Line], all: bool| steps.borrow_mut().push((lines.len(), all));
+        let lines = splash_ocr::text_in_steps(picture, &models, Some(&places)).unwrap();
+        let steps = steps.into_inner();
+        assert!(!lines.is_empty() && steps.iter().all(|s| s.0 > 0), "{steps:?}");
+        assert!(steps.last().unwrap().1 && steps.last().unwrap().0 >= lines.len());
+        if told.is_some() {
+            assert_eq!(steps.iter().map(|s| s.1).collect::<Vec<_>>(), [false, true]);
+        }
+    }
+}

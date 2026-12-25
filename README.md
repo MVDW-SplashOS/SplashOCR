@@ -18,6 +18,11 @@ splash-ocr -                    # a picture from another program
   them, and what they say. Without GTK: the apps have different versions.
   A reading can stand still while another picture goes first
   (`read_as_told`), and ends with its app.
+  Where there is text is known after some 60 ms, what it says some 100 to 300
+  ms later: `read_in_steps` tells the places first, so that selecting can
+  begin (`SPLASH_OCR_STEPS=1` has the program write them, as lines `places 0|1
+  [quads]` before the rest; 1 when that is all of them). `gentle` is for
+  pictures that nobody waits for yet.
   `over.rs` is for a translation in the place of the text: what is behind each
   line, which colour its letters have, and how new words go over the lines.
   `tongue.rs` tells the language of a few words, as on a sign.

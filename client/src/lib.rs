@@ -4,7 +4,7 @@
 
 use serde_json::{json, Value};
 use std::ffi::OsString;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -87,6 +87,14 @@ pub enum Go {
 /// [`read`], for more pictures than one: `now` says all the time whether this
 /// one is to go on.
 pub fn read_as_told(picture: &[u8], now: impl Fn() -> Go + Sync) -> Result<Text, String> {
+    read_in_steps(picture, false, now, None::<fn(Text, bool)>)
+}
+
+/// [`read_as_told`], which says first where there is text: `places` gets it as
+/// a [`Text`] whose characters are only guessed places (all are spaces), so
+/// that selecting can begin; and whether that is all of it, or more can be
+/// found. `gentle`: nobody waits for it yet.
+pub fn read_in_steps(picture: &[u8], gentle: bool, now: impl Fn() -> Go + Sync, mut places: Option<impl FnMut(Text, bool)>) -> Result<Text, String> {
     const OFTEN: Duration = Duration::from_millis(10);
     while now() == Go::Wait {
         std::thread::sleep(OFTEN);
@@ -95,7 +103,14 @@ pub fn read_as_told(picture: &[u8], now: impl Fn() -> Go + Sync) -> Result<Text,
     if !wanted() {
         return Err(STOPPED.into());
     }
-    let mut child = Command::new(program())
+    let mut command = Command::new(program());
+    if gentle {
+        command.env("SPLASH_OCR_GENTLE", "1");
+    }
+    if places.is_some() {
+        command.env("SPLASH_OCR_STEPS", "1");
+    }
+    let mut child = command
         .args(["--json", "-"])
         .env("SPLASH_OCR_PARENT", std::process::id().to_string())
         .stdin(Stdio::piped())
@@ -134,7 +149,19 @@ pub fn read_as_told(picture: &[u8], now: impl Fn() -> Go + Sync) -> Result<Text,
             }
             child.wait()
         });
-        let said = all({ stdout }.as_mut().map(|o| o as &mut dyn Read));
+        let mut said = Vec::new();
+        for line in stdout.map(|o| BufReader::new(o).split(b'\n')).into_iter().flatten().map_while(Result::ok) {
+            match (line.strip_prefix(b"places "), &mut places) {
+                (Some(l), Some(places)) => {
+                    let quads = l.get(2..).and_then(|q| serde_json::from_slice::<Vec<Quad>>(q).ok());
+                    quads.into_iter().for_each(|q| places(Text::places(&q), l[0] == b'1'));
+                }
+                _ => {
+                    said.extend(line);
+                    said.push(b'\n');
+                }
+            }
+        }
         done.store(true, Ordering::Relaxed);
         (sent.join().ok().flatten(), said, why.join().unwrap_or_default(), status.join())
     });
@@ -153,6 +180,17 @@ pub fn read_as_told(picture: &[u8], now: impl Fn() -> Go + Sync) -> Result<Text,
 }
 
 impl Text {
+    /// Lines that are not read yet: as many spaces as there may be characters.
+    fn places(quads: &[Quad]) -> Text {
+        let line = |quad: &Quad| {
+            let l = Line { quad: *quad, text: Vec::new(), cells: Vec::new() };
+            let n = (l.length() / l.height() * 2.2).round().clamp(1.0, 400.0) as usize;
+            let cell = |i: usize| (i as f64 / n as f64, (i + 1) as f64 / n as f64);
+            Line { text: vec!['\u{a0}'; n], cells: (0..n).map(cell).collect(), ..l }
+        };
+        Text { lines: quads.iter().map(line).collect() }
+    }
+
     pub fn parse(json: &str) -> Option<Text> {
         let v: Value = serde_json::from_str(json).ok()?;
         let line = |l: &Value| -> Option<Line> {
@@ -616,6 +654,16 @@ mod tests {
         let start = std::time::Instant::now();
         assert_eq!(read_as_told(&big, || if start.elapsed().as_millis() < 100 { Go::On } else if start.elapsed().as_millis() < 300 { Go::Wait } else { Go::Stop }), Err(STOPPED.into()));
         assert!(start.elapsed().as_secs() < 5);
+        // where there is text comes before what it says; an app that does not
+        // ask for that gets no such lines
+        says("cat > /dev/null; [ $SPLASH_OCR_STEPS ] && echo 'places 0 [[[0,0],[100,0],[100,10],[0,10]]]' && echo 'places 1 []'; echo \"{\\\"lines\\\": []$SPLASH_OCR_GENTLE}\"");
+        let mut steps = vec![];
+        assert_eq!(read_in_steps(&big, false, || Go::On, Some(|t, all| steps.push((t, all)))), Ok(Text::default()));
+        assert_eq!((steps.len(), steps[0].1, steps[1].1, steps[1].0.lines.len()), (2, false, true, 0));
+        let l = &steps[0].0.lines[0];
+        assert_eq!((l.text.len(), l.cells.len(), l.cells[21].1), (22, 22, 1.0));
+        assert_eq!(read(&big), Ok(Text::default()));
+        assert!(read_in_steps(&big, true, || Go::On, None::<fn(Text, bool)>).is_err(), "gentle is told");
         // another picture is wanted
         says("exec sleep 20");
         let start = std::time::Instant::now();

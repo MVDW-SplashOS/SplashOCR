@@ -21,12 +21,32 @@ const LONGEST: f32 = 1600.0;
 const ENLARGE: f32 = 2.0;
 const MOST: usize = 1000;
 
+/// The longest side for a first look.
+const GLIMPSE: f32 = 480.0;
+
 pub fn lines(picture: &RgbImage, models: &Path) -> Result<Vec<Quad>, String> {
+    lines_at(picture, models, (LONGEST / longest(picture)).min(ENLARGE))
+}
+
+fn longest(picture: &RgbImage) -> f32 {
+    picture.width().max(picture.height()).max(1) as f32
+}
+
+/// Most of the lines of a large picture, in a tenth of the time. None for a
+/// small one: [`lines`] is as fast there.
+pub fn glimpse(picture: &RgbImage, models: &Path) -> Result<Option<Vec<Quad>>, String> {
+    let long = longest(picture);
+    if long * ENLARGE < 2.0 * GLIMPSE {
+        return Ok(None);
+    }
+    lines_at(picture, models, (GLIMPSE / long).min(1.0)).map(Some)
+}
+
+fn lines_at(picture: &RgbImage, models: &Path, scale: f32) -> Result<Vec<Quad>, String> {
     let (w, h) = (picture.width() as f32, picture.height() as f32);
     if w < 4.0 || h < 4.0 {
         return Ok(vec![]);
     }
-    let scale = (LONGEST / w.max(h)).min(ENLARGE);
     let side = |n: f32| ((n * scale / 32.0).round() as u32).max(1) * 32;
     let (sw, sh) = (side(w), side(h));
     let small = imageops::resize(picture, sw, sh, imageops::FilterType::Triangle);

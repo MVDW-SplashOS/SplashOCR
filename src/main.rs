@@ -49,7 +49,13 @@ fn run(args: &[String]) -> Result<(), String> {
         _ => return Err(USAGE.into()),
     };
     let p = flat(picture(name)?);
-    let lines = splash_ocr::text_in(&p, &splash_ocr::models())?;
+    // (an app that asks for it also gets lines that begin with `places`, first)
+    let places = |lines: &[splash_ocr::Line], all: bool| {
+        let quads: Vec<_> = lines.iter().map(|l| l.quad).collect();
+        println!("places {} {}", u8::from(all), serde_json::json!(quads));
+    };
+    let steps = json && std::env::var_os("SPLASH_OCR_STEPS").is_some();
+    let lines = splash_ocr::text_in_steps(&p, &splash_ocr::models(), if steps { Some(&places) } else { None })?;
     if json {
         println!("{}", splash_ocr::json(&p, &lines));
     } else {
@@ -71,8 +77,15 @@ fn end_with_parent() {
     }
 }
 
+fn be_gentle() {
+    if splash_ocr::gentle() {
+        unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
+    }
+}
+
 fn main() -> ExitCode {
     end_with_parent();
+    be_gentle();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
