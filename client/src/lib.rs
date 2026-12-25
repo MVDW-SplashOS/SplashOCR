@@ -11,8 +11,12 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
+mod over;
 mod saved;
+mod tongue;
+pub use over::{flow, pieces, Block, Colour, Colours, Row, Slot};
 pub use saved::{keep, kept, words, Moment};
+pub use tongue::language;
 
 const STOPPED: &str = "not wanted any longer";
 
@@ -242,15 +246,29 @@ impl Text {
 
     /// The same, with the lines of a paragraph made one: for translating.
     pub fn paragraphs(&self, a: Spot, b: Spot) -> Vec<String> {
-        let parts: Vec<_> = self.parts(a, b).collect();
+        joined(self.said(&self.parts(a, b).collect::<Vec<_>>()))
+    }
+
+    /// The words of these parts, and whether the next is of the same paragraph.
+    fn said(&self, parts: &[(usize, std::ops::Range<usize>)]) -> Vec<(String, bool)> {
         let goes_on = |k: usize| parts.get(k + 1).is_some_and(|(next, _)| self.goes_on(parts[k].0, *next));
-        joined(parts.iter().enumerate().map(|(k, (i, r))| (self.lines[*i].text[r.clone()].iter().collect(), goes_on(k))))
+        parts.iter().enumerate().map(|(k, (i, r))| (self.lines[*i].text[r.clone()].iter().collect(), goes_on(k))).collect()
     }
 
     /// Line `next` belongs to the paragraph of line `i`.
     fn goes_on(&self, i: usize, next: usize) -> bool {
-        let (line, next) = (&self.lines[i], &self.lines[next]);
-        line.goes_on_beside(next) || line.goes_on_below(next)
+        let (line, after) = (&self.lines[i], &self.lines[next]);
+        line.goes_on_near(after) || self.row(i).goes_on_below(&self.row(next))
+    }
+
+    /// The words that are read apart from each other on the row of line `i`,
+    /// as one line.
+    fn row(&self, i: usize) -> Line {
+        let near = |k: &usize| self.lines[*k].goes_on_near(&self.lines[k + 1]);
+        let from = (0..i).rev().take_while(near).last().unwrap_or(i);
+        let to = (i..self.lines.len() - 1).take_while(near).last().map_or(i, |k| k + 1);
+        let (a, b) = (self.lines[from].quad, self.lines[to].quad);
+        Line { quad: [a[0], b[1], b[2], a[3]], text: self.lines[from..=to].iter().flat_map(|l| l.text.iter().copied()).collect(), cells: Vec::new() }
     }
 
     /// For a script that lets one select it, in a picture of this size: of
@@ -306,12 +324,18 @@ fn kind(c: char) -> u8 {
 /// Parts of lines, and of each whether the next is of the same paragraph, as
 /// paragraphs: a word that was split is one again.
 pub fn joined(parts: impl IntoIterator<Item = (String, bool)>) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+    joined_with(parts).into_iter().map(|p| p.0).collect()
+}
+
+/// The same, each with the parts it was made of.
+pub fn joined_with(parts: impl IntoIterator<Item = (String, bool)>) -> Vec<(String, std::ops::Range<usize>)> {
+    let mut out: Vec<(String, std::ops::Range<usize>)> = Vec::new();
     let mut more = false;
-    for (part, goes_on) in parts {
+    for (i, (part, goes_on)) in parts.into_iter().enumerate() {
         let part = part.trim();
         match out.last_mut().filter(|_| more) {
-            Some(p) => {
+            Some((p, of)) => {
+                of.end = i + 1;
                 let cjk = |c: Option<char>| c.is_some_and(|c| ('\u{2e80}'..'\u{a000}').contains(&c) || ('\u{f900}'..'\u{fb00}').contains(&c) || ('\u{ff00}'..'\u{fff0}').contains(&c));
                 let small = part.chars().next().is_some_and(char::is_lowercase);
                 let split = p.strip_suffix('-').filter(|w| small && w.chars().next_back().is_some_and(char::is_lowercase)).map(str::len);
@@ -322,11 +346,11 @@ pub fn joined(parts: impl IntoIterator<Item = (String, bool)>) -> Vec<String> {
                 }
                 p.push_str(part);
             }
-            None => out.push(part.into()),
+            None => out.push((part.into(), i..i + 1)),
         }
         more = goes_on;
     }
-    out.retain(|p| !p.is_empty());
+    out.retain(|p| !p.0.is_empty());
     out
 }
 
@@ -344,6 +368,11 @@ fn cells(at: &[f64]) -> Vec<(f64, f64)> {
 }
 
 impl Line {
+    fn length(&self) -> f64 {
+        let [a, b, ..] = self.quad;
+        (a[0] - b[0]).hypot(a[1] - b[1]).max(0.01)
+    }
+
     fn height(&self) -> f64 {
         let [a, _, _, d] = self.quad;
         (a[0] - d[0]).hypot(a[1] - d[1]).max(0.01)
@@ -386,13 +415,24 @@ impl Line {
         (0.2..0.8).contains(&v)
     }
 
+    /// The same, and not in another column or cell.
+    fn goes_on_near(&self, next: &Line) -> bool {
+        let (from, _) = self.along(next.place(0.0, 0.5));
+        self.goes_on_beside(next) && (0.5..1.0 + 1.5 * self.height() / self.length()).contains(&from)
+    }
+
     /// `next` is the next line of the same paragraph: just below, about as
     /// high, and this one is not one that ends early.
     fn goes_on_below(&self, next: &Line) -> bool {
         let (from, top) = self.along(next.place(0.0, 0.5));
         let (to, _) = self.along(next.place(1.0, 0.5));
-        let (h, n) = (self.height(), next.height());
-        (0.8..2.0).contains(&top) && h.max(n) < 1.4 * h.min(n) && from.max(0.0) < to.min(1.0) && to - from.min(0.0) < 1.6
+        let off = |a: f64, b: f64| a.max(b) / a.min(b);
+        let wide = |l: &Line| l.length() / l.text.len().max(1) as f64;
+        let high = off(self.height(), next.height());
+        // (the letters are as wide: then how high the reader finds a line says
+        // little, with only small letters it is lower)
+        let same = high < 2.0 && self.text.len().min(next.text.len()) > 5 && off(wide(self), wide(next)) < 1.2;
+        (0.8..if same { 2.5 } else { 2.0 }).contains(&top) && (high < 1.4 || same) && from.max(0.0) < to.min(1.0) && to - from.min(0.0) < 1.6
     }
 }
 

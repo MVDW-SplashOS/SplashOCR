@@ -18,6 +18,9 @@ splash-ocr -                    # a picture from another program
   them, and what they say. Without GTK: the apps have different versions.
   A reading can stand still while another picture goes first
   (`read_as_told`), and ends with its app.
+  `over.rs` is for a translation in the place of the text: what is behind each
+  line, which colour its letters have, and how new words go over the lines.
+  `tongue.rs` tells the language of a few words, as on a sign.
 
 ## What was read, kept
 
