@@ -11,9 +11,11 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
+mod cut;
 mod over;
 mod saved;
 mod tongue;
+pub use cut::{can_cut, Cut, Cutter};
 pub use over::{flow, pieces, Block, Colour, Colours, Row, Slot};
 pub use saved::{keep, kept, words, Moment};
 pub use tongue::language;
@@ -49,11 +51,14 @@ fn program() -> OsString {
 
 /// Whether this system can read pictures.
 pub fn available() -> bool {
-    let p = program();
-    if std::path::Path::new(&p).components().count() > 1 {
-        return std::path::Path::new(&p).is_file();
+    runs(&program())
+}
+
+fn runs(p: &std::ffi::OsStr) -> bool {
+    if std::path::Path::new(p).components().count() > 1 {
+        return std::path::Path::new(p).is_file();
     }
-    std::env::var_os("PATH").is_some_and(|all| std::env::split_paths(&all).any(|d| d.join(&p).is_file()))
+    std::env::var_os("PATH").is_some_and(|all| std::env::split_paths(&all).any(|d| d.join(p).is_file()))
 }
 
 /// Pixels as a picture `read` takes: 4 bytes each, red first, no space between rows.

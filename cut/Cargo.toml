@@ -1,0 +1,12 @@
+[package]
+name = "splash-cut"
+version = "0.1.0"
+edition = "2021"
+description = "Cuts an object out of a picture, on this computer"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/MVDW-SplashOS/SplashOCR"
+
+[dependencies]
+rten = { version = "0.28", default-features = false, features = ["onnx_format", "mmap"] }
+rten-tensor = "0.28"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "rayon"] }

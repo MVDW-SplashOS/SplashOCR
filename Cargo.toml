@@ -1,5 +1,5 @@
 [workspace]
-members = ["client"]
+members = ["client", "cut"]
 
 [package]
 name = "splash-ocr"

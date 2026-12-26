@@ -1,7 +1,8 @@
 # SplashOCR
 
 Reads the text in pictures, on this computer: nothing is sent anywhere. For
-"Text in Picture" in SplashMedia and in Surf.
+"Text in Picture" in SplashMedia and in Surf. And cuts an object out of a
+picture (`splash-cut`), for holding the pointer on it in SplashMedia.
 
 ```
 splash-ocr picture.png          # the text
@@ -27,6 +28,20 @@ splash-ocr -                    # a picture from another program
   line, which colour its letters have, and how new words go over the lines.
   `tongue.rs` tells the language of a few words, as on a sign.
 
+- `cut/`: `splash-cut`. `splash-cut picture.png X Y out.png` saves the object
+  at that pixel, with nothing around it.
+
+## Objects
+
+`splash-cut -` reads a picture once and answers for any point of it
+(`client/src/cut.rs`: `Cutter`). The first look takes most of a second, a
+point after that some 40 ms. The model gives three masks, from a part to the
+whole, 256 pixels wide. `mask.rs` takes the largest that is certain (the car,
+not its wheel; one it doubts is asked about again), only the piece at the
+point, and nothing when that is background. Then the object is looked at once
+more from closer by, and `edge.rs` moves its edge to where the picture
+changes.
+
 ## What was read, kept
 
 `client/src/saved.rs` keeps what was read in a file of the user (`keep`,
@@ -46,14 +61,18 @@ its accents), Chinese and Japanese, Cyrillic, Korean, Arabic, Devanagari,
 Greek and Thai. The longest lines tell which one a picture has; a few words
 in another script between them can be left out.
 
+For objects: Meta's Segment Anything 2.1, tiny, 8 bits (Apache-2.0), as
+converted by the ONNX community; `models-cut.txt`, into `models/cut/`.
+
 ## Building and testing
 
 ```
 ./fetch-models.sh
-cargo build --release
+cargo build --release --workspace
 SPLASH_OCR_MODELS=models target/release/splash-ocr picture.png
 cargo test --workspace --release
 ```
 
 `SPLASH_OCR` names another program for the apps, `SPLASH_OCR_MODELS` another
-folder of models (`/usr/share/splash-ocr`).
+folder of models (`/usr/share/splash-ocr`); `SPLASH_CUT` and
+`SPLASH_CUT_MODELS` (`/usr/share/splash-cut`) are the same for objects.

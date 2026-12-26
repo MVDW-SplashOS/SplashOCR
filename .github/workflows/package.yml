@@ -41,7 +41,7 @@ jobs:
 
       - name: Verification build and tests (offline, vendored)
         run: |
-          cargo build --release --offline
+          cargo build --release --offline --workspace
           cargo test --release --offline --workspace
 
       - name: Assemble the source package tarball
@@ -50,7 +50,7 @@ jobs:
           ver="${{ steps.version.outputs.version }}"
           pkg="splash_ocr-$ver"
           mkdir -p "stage/$pkg"
-          cp -r Cargo.toml Cargo.lock README.md LICENSE src client models models.txt .cargo vendor "stage/$pkg/"
+          cp -r Cargo.toml Cargo.lock README.md LICENSE src client cut models models.txt models-cut.txt .cargo vendor "stage/$pkg/"
           # the build recipe, as in every repacked package
           cp -r packaging/. "stage/$pkg/"
           tar --owner=0 --group=0 --numeric-owner \
