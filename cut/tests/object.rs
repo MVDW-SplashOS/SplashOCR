@@ -2,7 +2,8 @@
 //! of it.
 
 use image::{Rgb, RgbImage};
-use splash_cut::Eye;
+use splash_cut::ring::Ring;
+use splash_cut::{Cut, Eye};
 use std::path::Path;
 
 #[test]
@@ -30,10 +31,8 @@ fn the_ball_and_not_the_table() {
     });
     let eye = Eye::open(&models).unwrap();
     let seen = eye.look(&p).unwrap();
-    let on: [(f32, f32, &dyn Fn(u32, u32) -> bool); 2] = [(480.0, 600.0, &|x, y| ball(x as f32, y as f32) < 180.0), (1050.0, 600.0, &square)];
-    for (x, y, inside) in on {
-        let first = eye.object(&p, &seen, (x, y)).unwrap().expect("an object");
-        let cut = eye.closer(&p, &first).unwrap().unwrap_or(first).cut;
+    // 1: it is just that
+    let same = |cut: &Cut, inside: &dyn Fn(u32, u32) -> bool| {
         let (mut both, mut any) = (0, 0);
         for v in 0..h {
             for u in 0..w {
@@ -43,8 +42,28 @@ fn the_ball_and_not_the_table() {
                 any += u32::from(it || inside(u, v));
             }
         }
-        assert!(both as f32 / any as f32 > 0.97, "{both} of {any} at {x}");
+        both as f32 / any as f32
+    };
+    let on: [(f32, f32, &dyn Fn(u32, u32) -> bool); 2] = [(480.0, 600.0, &|x, y| ball(x as f32, y as f32) < 180.0), (1050.0, 600.0, &square)];
+    for (x, y, inside) in on {
+        let first = eye.object(&p, &seen, (x, y)).unwrap().expect("an object");
+        let cut = eye.closer(&p, &first).unwrap().unwrap_or(first).cut;
+        let r = same(&cut, inside);
+        assert!(r > 0.97, "{r} at {x}");
     }
     // the wall is no object
     assert!(eye.object(&p, &seen, (700.0, 100.0)).unwrap().is_none());
+
+    // a line around each of them
+    let around = |x: f32, y: f32, a: f32, b: f32| Ring::new((0..60).map(|i| (i as f32 / 60.0 * std::f32::consts::TAU).sin_cos()).map(|(s, c)| (x + a * c, y + b * s)).collect(), (w, h)).unwrap();
+    for (ring, inside) in [(around(510.0, 550.0, 240.0, 230.0), on[0].2), (around(1090.0, 610.0, 260.0, 250.0), on[1].2)] {
+        let first = eye.ringed(&p, &seen, &ring).unwrap();
+        let r = same(&eye.ringed_closer(&p, first.as_ref(), &ring).unwrap(), inside);
+        assert!(r > 0.96, "{r} in {ring:?}");
+    }
+    // a piece of the wall, about as it was drawn
+    let ring = around(750.0, 200.0, 120.0, 90.0);
+    let first = eye.ringed(&p, &seen, &ring).unwrap();
+    let r = same(&eye.ringed_closer(&p, first.as_ref(), &ring).unwrap(), &|x, y| ((x as f32 - 750.0) / 120.0).hypot((y as f32 - 200.0) / 90.0) < 1.0);
+    assert!(r > 0.85, "{r} of the wall");
 }

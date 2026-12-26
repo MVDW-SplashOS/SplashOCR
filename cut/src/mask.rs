@@ -10,6 +10,8 @@ const GOOD: f32 = 0.8;
 const DOUBT: f32 = 0.35;
 /// A hole smaller than this many cells is none.
 const HOLE: usize = 60;
+/// A loose piece smaller than this part of all is none.
+const CRUMB: usize = 30;
 /// What there was no doubt of.
 const OUT: f32 = -6.0;
 
@@ -56,7 +58,7 @@ impl Mask {
     }
 
     /// Does it stay the same when one is a little stricter? 0 to 1
-    fn steady(&self) -> f32 {
+    pub fn steady(&self) -> f32 {
         let above = |t: f32| self.0.iter().filter(|l| **l > t).count() as f32;
         above(1.0) / above(-1.0).max(1.0)
     }
@@ -73,6 +75,10 @@ impl Mask {
         let mut mine = vec![false; SIDE * SIDE];
         piece.iter().for_each(|i| mine[*i] = true);
         self.0.iter_mut().zip(&mine).filter(|(l, m)| **l > 0.0 && !**m).for_each(|(l, _)| *l = OUT);
+        Some(self.filled())
+    }
+
+    fn filled(mut self) -> Mask {
         let mut seen = vec![false; SIDE * SIDE];
         for i in 0..SIDE * SIDE {
             if self.0[i] <= 0.0 && !seen[i] {
@@ -82,7 +88,35 @@ impl Mask {
                 }
             }
         }
-        Some(self)
+        self
+    }
+
+    /// Only what is on in `there` too, without the crumbs.
+    pub fn within(mut self, there: &Mask) -> Option<Mask> {
+        self.0.iter_mut().zip(&there.0).filter(|(_, t)| **t <= 0.0).for_each(|(l, _)| *l = l.min(OUT));
+        let least = (self.size() / CRUMB).max(4);
+        let mut seen = vec![false; SIDE * SIDE];
+        for i in 0..SIDE * SIDE {
+            if self.0[i] > 0.0 && !seen[i] {
+                let (piece, _) = self.spread(i, true, &mut seen);
+                if piece.len() < least {
+                    piece.into_iter().for_each(|i| self.0[i] = OUT);
+                }
+            }
+        }
+        (self.size() > 0).then(|| self.filled())
+    }
+
+    /// `by` cells more on all sides.
+    pub fn wider(&self, by: usize) -> Mask {
+        let mut out = Mask(vec![-1.0; SIDE * SIDE]);
+        for i in (0..SIDE * SIDE).filter(|i| self.0[*i] > 0.0) {
+            let (x, y) = (i % SIDE, i / SIDE);
+            for v in y.saturating_sub(by)..(y + by + 1).min(SIDE) {
+                out.0[v * SIDE + x.saturating_sub(by)..v * SIDE + (x + by + 1).min(SIDE)].fill(1.0);
+            }
+        }
+        out
     }
 
     /// The cells that hang together with this one, and whether they reach the

@@ -62,8 +62,19 @@ impl Cutter {
 
     /// The object at a pixel of the picture. `each` gets it as soon as it is
     /// known, and once more when its edge is sharper. False: there is none.
-    pub fn object(&mut self, x: f64, y: f64, mut each: impl FnMut(Cut)) -> Result<bool, String> {
-        self.send(format!("{x:.1} {y:.1}\n").as_bytes())?;
+    pub fn object(&mut self, x: f64, y: f64, each: impl FnMut(Cut)) -> Result<bool, String> {
+        self.ask(format!("{x:.1} {y:.1}\n"), each)
+    }
+
+    /// The same for what a line was drawn around, given as its corners. There
+    /// is always something in it, unless it goes around nothing.
+    pub fn around(&mut self, line: &[(f64, f64)], each: impl FnMut(Cut)) -> Result<bool, String> {
+        let corners: String = line.iter().map(|(x, y)| format!(" {x:.1},{y:.1}")).collect();
+        self.ask(format!("around{corners}\n"), each)
+    }
+
+    fn ask(&mut self, what: String, mut each: impl FnMut(Cut)) -> Result<bool, String> {
+        self.send(what.as_bytes())?;
         loop {
             let mut line = String::new();
             self.from.read_line(&mut line).map_err(|e| format!("splash-cut: {e}"))?;
@@ -138,7 +149,7 @@ mod tests {
         let f = dir.join("cut");
         // (a picture of 3 by 1; what it is asked is written down)
         let head = crate::picture(3, 1, &[]).len() + 12;
-        std::fs::write(&f, format!("#!/bin/sh\nhead -c {head} > {0}/picture\nread a; echo \"$a\" > {0}/asked\nprintf 'object 1 0 2 1 more\\n\\377\\377object 1 0 2 1 last\\n\\377\\100'\nread a; echo nothing\nread a\n", dir.display())).unwrap();
+        std::fs::write(&f, format!("#!/bin/sh\nhead -c {head} > {0}/picture\nread a; echo \"$a\" > {0}/asked\nprintf 'object 1 0 2 1 more\\n\\377\\377object 1 0 2 1 last\\n\\377\\100'\nread a; echo \"$a\" >> {0}/asked; echo nothing\nread a\n", dir.display())).unwrap();
         std::fs::set_permissions(&f, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         std::env::set_var("SPLASH_CUT", &f);
         assert!(can_cut());
@@ -150,7 +161,8 @@ mod tests {
         assert_eq!((all.len(), &all[1]), (2, &Cut { x: 1, y: 0, w: 2, h: 1, alpha: vec![255, 64] }));
         // the edge has more of the red of the object than of the green behind
         assert_eq!(all[1].out_of(&p, 3), [200, 0, 0, 255, 149, 50, 0, 64]);
-        assert!(!c.object(0.0, 0.0, |_| panic!()).unwrap());
+        assert!(!c.around(&[(0.0, 0.0), (3.0, 0.25), (3.0, 1.0)], |_| panic!()).unwrap());
+        assert_eq!(std::fs::read_to_string(dir.join("asked")).unwrap(), "1.5 0.5\naround 0.0,0.0 3.0,0.2 3.0,1.0\n");
         // it ends: an error, not for ever
         assert!(c.object(0.0, 0.0, |_| panic!()).is_err());
         std::env::set_var("SPLASH_CUT", dir.join("none"));

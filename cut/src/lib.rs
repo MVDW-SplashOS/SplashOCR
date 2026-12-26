@@ -9,9 +9,11 @@
 
 pub mod edge;
 pub mod mask;
+pub mod ring;
 
 use image::{imageops, RgbImage};
 use mask::{Mask, Piece, SIDE};
+use ring::Ring;
 use rten::{Model, Value};
 use rten_tensor::prelude::*;
 use rten_tensor::NdTensor;
@@ -23,6 +25,10 @@ const SEES: u32 = 1024;
 const AROUND: f32 = 0.12;
 /// An object larger than this part of the picture is not looked at again.
 const CLOSE: f32 = 0.75;
+/// The same for a ring: the model takes what is around a thing for a part of it
+/// when it sees little of that.
+const BESIDE: f32 = 1.0;
+const NEARER: f32 = 0.9;
 
 pub fn models() -> PathBuf {
     std::env::var_os("SPLASH_CUT_MODELS").map_or("/usr/share/splash-cut".into(), PathBuf::from)
@@ -85,15 +91,17 @@ impl Eye {
         Ok(Seen { area, features })
     }
 
-    /// The three masks for a point (and a box) of the picture.
-    fn masks(&self, seen: &Seen, (x, y): (f32, f32), around: Option<Area>) -> Result<Vec<Mask>, String> {
+    /// The three masks for a point or a box of the picture, or both.
+    fn masks(&self, seen: &Seen, at: Option<(f32, f32)>, around: Option<Area>) -> Result<Vec<Mask>, String> {
         let a = seen.area;
         let fit = |x: f32, y: f32| [(x - a.x as f32) / a.w as f32 * SEES as f32, (y - a.y as f32) / a.h as f32 * SEES as f32];
         let boxes: Vec<f32> = around.iter().flat_map(|b| [fit(b.x as f32, b.y as f32), fit((b.x + b.w) as f32, (b.y + b.h) as f32)].concat()).collect();
+        // (it does not take none: one that is no point)
+        let (point, kind) = at.map_or(([0.0; 2], -1i32), |(x, y)| (fit(x, y), 1));
         let id = |name: &str| self.find.node_id(name).map_err(fail);
         let mut ins: Vec<(rten::NodeId, rten::ValueOrView)> = vec![
-            (id("input_points")?, NdTensor::from_data([1, 1, 1, 2], fit(x, y).to_vec()).into()),
-            (id("input_labels")?, NdTensor::from_data([1, 1, 1], vec![1i32]).into()),
+            (id("input_points")?, NdTensor::from_data([1, 1, 1, 2], point.to_vec()).into()),
+            (id("input_labels")?, NdTensor::from_data([1, 1, 1], vec![kind]).into()),
             (id("input_boxes")?, NdTensor::from_data([1, boxes.len() / 4, 4], boxes).into()),
         ];
         for (i, f) in seen.features.iter().enumerate() {
@@ -109,14 +117,14 @@ impl Eye {
     pub fn object(&self, picture: &RgbImage, seen: &Seen, at: (f32, f32)) -> Result<Option<Found>, String> {
         let a = seen.area;
         let cell = (((at.0 - a.x as f32) / a.w as f32 * SIDE as f32) as usize, ((at.1 - a.y as f32) / a.h as f32 * SIDE as f32) as usize);
-        let mut all: Vec<Piece> = self.masks(seen, at, None)?.into_iter().filter_map(|m| Piece::new(m, cell)).collect();
+        let mut all: Vec<Piece> = self.masks(seen, Some(at), None)?.into_iter().filter_map(|m| Piece::new(m, cell)).collect();
         let best = mask::whole(all.clone()).map_or(0, |p| p.size);
         // something larger that it is not sure of: asked again, about that
         if let Some(p) = all.iter().filter(|p| p.doubtful() && p.size > best).max_by(|a, b| a.sure.total_cmp(&b.sure)) {
             let [l, t, r, b] = p.mask.bounds().unwrap_or_default().map(|c| c as f32 / SIDE as f32);
             let (w, h) = (a.w as f32, a.h as f32);
             let there = Area { x: a.x + (l * w) as u32, y: a.y + (t * h) as u32, w: ((r - l) * w).ceil() as u32, h: ((b - t) * h).ceil() as u32 };
-            let again = self.masks(seen, at, Some(there))?.into_iter().filter_map(|m| Piece::new(m, cell)).filter(|n| n.mask.like(&p.mask) > 0.7);
+            let again = self.masks(seen, Some(at), Some(there))?.into_iter().filter_map(|m| Piece::new(m, cell)).filter(|n| n.mask.like(&p.mask) > 0.7);
             let again: Vec<Piece> = again.collect();
             all.extend(again);
         }
@@ -134,11 +142,48 @@ impl Eye {
         }
         let seen = self.look_at(picture, part)?;
         let before = found.mask.part(found.of, part);
-        let all = self.masks(&seen, found.at, Some(o))?;
+        let all = self.masks(&seen, Some(found.at), Some(o))?;
         let cell = (((found.at.0 - part.x as f32) / part.w as f32 * SIDE as f32) as usize, ((found.at.1 - part.y as f32) / part.h as f32 * SIDE as f32) as usize);
         let same = all.into_iter().filter_map(|m| m.cleaned(cell)).map(|m| (m.like(&before), m)).max_by(|a, b| a.0.total_cmp(&b.0));
         Ok(same.filter(|s| s.0 > 0.75).and_then(|(_, m)| Found::new(picture, m, part, found.at, edge::FINE)).or_else(finer))
     }
+
+    /// What this ring was drawn around, in what was seen; with how sure that
+    /// is.
+    fn meant(&self, seen: &Seen, ring: &Ring) -> Result<Option<(f32, Mask)>, String> {
+        let Some((sure, m)) = ring.meant(self.masks(seen, None, Some(ring.area()))?, seen.area) else { return Ok(None) };
+        // (once more with its own place: the ring is not that exact)
+        let (a, [l, t, r, b]) = (seen.area, m.bounds().unwrap_or_default().map(|c| c as f32 / SIDE as f32));
+        let (w, h) = (a.w as f32, a.h as f32);
+        let there = Area { x: a.x + (l * w) as u32, y: a.y + (t * h) as u32, w: ((r - l) * w).ceil() as u32, h: ((b - t) * h).ceil() as u32 };
+        let again = ring.meant(self.masks(seen, None, Some(there))?, a);
+        Ok(again.filter(|n| n.0 > sure).or(Some((sure, m))))
+    }
+
+    /// The object in the ring, quickly; nothing when that takes a closer look.
+    pub fn ringed(&self, picture: &RgbImage, seen: &Seen, ring: &Ring) -> Result<Option<Around>, String> {
+        let Some((sure, mask)) = self.meant(seen, ring)? else { return Ok(None) };
+        Ok(edge::cut(picture, &mask, seen.area, edge::QUICK).map(|cut| Around { cut, sure, mask, of: seen.area }))
+    }
+
+    /// The same from closer by. What is no object to the model comes off as
+    /// the ring was drawn: somebody wants it.
+    pub fn ringed_closer(&self, picture: &RgbImage, first: Option<&Around>, ring: &Ring) -> Result<Cut, String> {
+        let part = grown(ring.area(), BESIDE, picture);
+        let nearer = (part.w as f32 / picture.width() as f32).max(part.h as f32 / picture.height() as f32) <= NEARER;
+        let next = if nearer { self.meant(&self.look_at(picture, part)?, ring)? } else { None };
+        // (from closer by it is right, unless it is much less sure of it)
+        let next = next.filter(|n| first.is_none_or(|f| n.0 > f.sure - 0.15)).and_then(|(_, m)| edge::cut(picture, &m, part, edge::FINE));
+        Ok(next.or_else(|| first.and_then(|f| edge::cut(picture, &f.mask, f.of, edge::FINE))).unwrap_or_else(|| ring.cut()))
+    }
+}
+
+/// What is in a ring, and what is needed to make it sharper.
+pub struct Around {
+    pub cut: Cut,
+    pub sure: f32,
+    mask: Mask,
+    of: Area,
 }
 
 /// An object, and what is needed to look at it again.

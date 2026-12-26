@@ -29,7 +29,8 @@ splash-ocr -                    # a picture from another program
   `tongue.rs` tells the language of a few words, as on a sign.
 
 - `cut/`: `splash-cut`. `splash-cut picture.png X Y out.png` saves the object
-  at that pixel, with nothing around it.
+  at that pixel, with nothing around it; `splash-cut picture.png around X,Y
+  X,Y X,Y… out.png` what this line goes around.
 
 ## Objects
 
@@ -41,6 +42,12 @@ not its wheel; one it doubts is asked about again), only the piece at the
 point, and nothing when that is background. Then the object is looked at once
 more from closer by, and `edge.rs` moves its edge to where the picture
 changes.
+
+A line `around X,Y X,Y…` instead of a point is drawn around something
+(`Cutter::around`, `ring.rs`). The model gets the box around it as a hint, and
+of its masks the one counts that is inside the line and reaches it on all
+sides: one that goes on outside is of something else. What is outside is cut
+off. When no mask is good enough, all that is inside the line comes off.
 
 ## What was read, kept
 
